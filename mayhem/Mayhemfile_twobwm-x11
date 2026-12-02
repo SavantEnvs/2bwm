@@ -1,0 +1,9 @@
+project: savantenvs/2bwm
+target: twobwm-x11
+testsuite:
+  - https://$MAYHEM_DOMAIN/$MAYHEM_PROJECT/$MAYHEM_TARGET/testsuite.tar
+  - file://mayhem/twobwm-x11/testsuite
+cmds:
+  - cmd: /mayhem/mayhem/build/twobwm_x11 @@
+    afl: true
+    timeout: 10
