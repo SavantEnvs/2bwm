@@ -29,7 +29,6 @@
 #include <xcb/xcb_xrm.h>
 #include <X11/keysym.h>
 #include "khash.h"
-#include "list.h"
 #include "definitions.h"
 #include "types.h"
 
@@ -37,6 +36,7 @@
 ///---Globals---///
 static xcb_generic_event_t *ev  = NULL;
 static void (*events[XCB_NO_OPERATION])(xcb_generic_event_t *e);
+static xcb_key_symbols_t *keysyms;
 static unsigned int numlockmask = 0;
 static bool is_sloppy = true;              // by default use sloppy focus
 int sigcode = 0;                           // Signal code. Non-zero if we've been interruped by a signal.
@@ -49,21 +49,17 @@ struct client *focuswin = NULL;            // Current focus window.
 struct client *lastwin[WORKSPACES];        // Last focused window.
 static xcb_drawable_t top_win=0;           // Window always on top.
 static xcb_drawable_t dock_win=0;          // A single dock always on top.
-static struct item *wslist[WORKSPACES];
-KHASH_MAP_INIT_INT(clients, struct client *)
+static struct {
+	struct client *head, *tail;
+} workspaces[WORKSPACES];
+/* Window IDs from different X connections can share their low bits. */
+KHASH_INIT(clients, khint32_t, struct client *, 1, kh_int_hash_func2, kh_int_hash_equal)
 KHASH_MAP_INIT_INT(monitors, struct monitor *)
 static khash_t(clients) *clientmap = NULL; // Client windows indexed by window id.
 static khash_t(monitors) *monitormap = NULL; // Physical outputs indexed by RANDR id.
 ///---Global configuration.---///
-static const char *atomnames[NB_ATOMS][1] = {
-	{"WM_DELETE_WINDOW"},
-	{"WM_CHANGE_STATE"},
-	{"WM_TAKE_FOCUS"},
-	{"WM_STATE"},
-	{"WM_CLIENT_LEADER"}
-};
-
 xcb_atom_t ATOM[NB_ATOMS];
+enum { NAME_WORDS = 60 };
 ///---Functions prototypes---///
 static void run(void);
 static bool setup(int);
@@ -116,10 +112,9 @@ static void deletewin(const Arg *arg);
 static void deletewin_client(struct client *);
 static void unkillable(const Arg *arg);
 static void fix(const Arg *arg);
-static void check_name(struct client *);
+static void check_name(struct client *, xcb_get_property_cookie_t);
 static void set_wm_state(xcb_window_t, uint32_t);
 static void update_net_wm_state(struct client *);
-static xcb_window_t get_client_leader(xcb_window_t);
 static struct monitor *get_current_monitor(void);
 static void configurerequest(xcb_generic_event_t *);
 static void buttonpress(xcb_generic_event_t *);
@@ -130,7 +125,6 @@ static void circulaterequest(xcb_generic_event_t *);
 static void newwin(xcb_generic_event_t *);
 static void handle_keypress(xcb_generic_event_t *);
 static xcb_cursor_t Create_Font_Cursor(xcb_connection_t *, uint16_t);
-static xcb_keycode_t *xcb_get_keycodes(xcb_keysym_t);
 static xcb_screen_t *xcb_screen_of_display(xcb_connection_t *, int);
 static struct client *setupwin(xcb_window_t);
 static struct client create_back_win(void);
@@ -146,7 +140,6 @@ static void unkillablewindow(struct client *);
 static void fixwindow(struct client *);
 static uint32_t getcolor(const char *);
 static void forgetclient(struct client *);
-static void forgetwin(xcb_window_t);
 static void fitonscreen(struct client *);
 static void getoutputs(xcb_randr_output_t *,const int, xcb_timestamp_t);
 static void arrbymon(struct monitor *);
@@ -171,11 +164,10 @@ static void mouseresize(struct client *,const int16_t,const int16_t);
 static void setborders(struct client *,const bool);
 static void unmax(struct client *);
 static bool getpointer(const xcb_drawable_t *, int16_t *,int16_t *);
-static bool getgeom(const xcb_drawable_t *, int16_t *, int16_t *, uint16_t *,uint16_t *, uint8_t *);
+static bool getgeom(struct client *, xcb_get_geometry_cookie_t);
 static void configwin(xcb_window_t, uint16_t,const struct winconf *);
 static void sigcatch(const int);
 static void ewmh_init(void);
-static xcb_atom_t getatom(const char *);
 static void getmonsize(int8_t, int16_t *, int16_t *, uint16_t *, uint16_t *,const struct client *);
 static void noborder(int16_t *,struct client *, bool);
 static void movepointerback(const int16_t, const int16_t, const struct client *);
@@ -221,22 +213,40 @@ delmonitor(struct monitor *mon)
 	free(mon);
 }
 
-xcb_window_t
-get_client_leader(xcb_window_t win)
+static xcb_get_property_cookie_t
+request_client_leader(xcb_window_t win)
 {
-	xcb_get_property_cookie_t cookie = xcb_get_property(conn, false, win,
+	return xcb_get_property(conn, false, win,
 			ATOM[wm_client_leader], XCB_ATOM_WINDOW, 0, 1);
+}
+
+static xcb_window_t
+read_client_leader(xcb_get_property_cookie_t cookie)
+{
 	xcb_get_property_reply_t *reply = xcb_get_property_reply(conn, cookie, NULL);
 	xcb_window_t leader = XCB_NONE;
 
 	if (!reply)
 		return XCB_NONE;
 
-	if (xcb_get_property_value_length(reply) >= sizeof(xcb_window_t))
+	if (reply->format == 32 && reply->value_len == 1)
 		leader = *(xcb_window_t *)xcb_get_property_value(reply);
 
 	free(reply);
 	return leader;
+}
+
+static struct client *
+find_client_by_leader(xcb_window_t leader, const struct client *skip)
+{
+	for (khiter_t k = kh_begin(clientmap); k != kh_end(clientmap); ++k) {
+		if (!kh_exist(clientmap, k))
+			continue;
+		struct client *client = kh_value(clientmap, k);
+		if (client != skip && client->leader == leader)
+			return client;
+	}
+	return NULL;
 }
 
 void
@@ -272,10 +282,36 @@ update_net_wm_state(struct client *cl)
 	xcb_ewmh_set_wm_state(ewmh, cl->id, count, states);
 }
 
+static void
+setsizehints(struct client *cl, const xcb_size_hints_t *hints)
+{
+	if (hints->flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE) {
+		cl->min_width = hints->min_width;
+		cl->min_height = hints->min_height;
+	}
+	if (hints->flags & XCB_ICCCM_SIZE_HINT_P_MAX_SIZE) {
+		cl->max_width = hints->max_width;
+		cl->max_height = hints->max_height;
+	}
+	if (hints->flags & XCB_ICCCM_SIZE_HINT_P_RESIZE_INC) {
+		cl->width_inc = hints->width_inc;
+		cl->height_inc = hints->height_inc;
+	}
+	if (hints->flags & XCB_ICCCM_SIZE_HINT_BASE_SIZE) {
+		cl->base_width = hints->base_width;
+		cl->base_height = hints->base_height;
+	}
+}
+
 void
 propertynotify(xcb_generic_event_t *ev)
 {
 	xcb_property_notify_event_t *e = (xcb_property_notify_event_t *)ev;
+
+	if (e->atom != XCB_ATOM_WM_HINTS && e->atom != XCB_ATOM_WM_NORMAL_HINTS &&
+			e->atom != XCB_ATOM_WM_TRANSIENT_FOR && e->atom != ATOM[wm_client_leader])
+		return;
+
 	struct client *cl = findclient(&e->window);
 
 	if (NULL == cl)
@@ -291,36 +327,38 @@ propertynotify(xcb_generic_event_t *ev)
 	} else if (e->atom == XCB_ATOM_WM_NORMAL_HINTS) {
 		xcb_size_hints_t hints;
 		if (xcb_icccm_get_wm_normal_hints_reply(conn,
-				xcb_icccm_get_wm_normal_hints_unchecked(conn, cl->id), &hints, NULL)) {
-			if (hints.flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE) {
-				cl->min_width  = hints.min_width;
-				cl->min_height = hints.min_height;
-			}
-			if (hints.flags & XCB_ICCCM_SIZE_HINT_P_MAX_SIZE) {
-				cl->max_width  = hints.max_width;
-				cl->max_height = hints.max_height;
-			}
-			if (hints.flags & XCB_ICCCM_SIZE_HINT_P_RESIZE_INC) {
-				cl->width_inc  = hints.width_inc;
-				cl->height_inc = hints.height_inc;
-			}
-			if (hints.flags & XCB_ICCCM_SIZE_HINT_BASE_SIZE) {
-				cl->base_width  = hints.base_width;
-				cl->base_height = hints.base_height;
-			}
-		}
+				xcb_icccm_get_wm_normal_hints_unchecked(conn, cl->id), &hints, NULL))
+			setsizehints(cl, &hints);
+	} else if (e->atom == ATOM[wm_client_leader]) {
+		cl->leader = e->state == XCB_PROPERTY_DELETE ? XCB_NONE :
+			read_client_leader(request_client_leader(cl->id));
 	} else if (e->atom == XCB_ATOM_WM_TRANSIENT_FOR) {
 		xcb_window_t prop;
 		if (xcb_icccm_get_wm_transient_for_reply(conn,
 				xcb_icccm_get_wm_transient_for_unchecked(conn, cl->id), &prop, NULL)) {
 			struct client *parent = findclient(&prop);
 			if (parent) {
-				cl->ws = parent->ws;
+				uint32_t oldws = cl->monitor ? cl->monitor->curws : curws;
+				uint32_t newws = parent->monitor ? parent->monitor->curws : curws;
+				bool was_visible = cl->ws == oldws;
+
+				if (cl->ws != parent->ws) {
+					delfromworkspace(cl);
+					addtoworkspace(cl, parent->ws);
+				}
 				cl->monitor = parent->monitor;
 				cl->x = parent->x + (int16_t)(parent->width / 2) - (int16_t)(cl->width / 2);
 				cl->y = parent->y + (int16_t)(parent->height / 2) - (int16_t)(cl->height / 2);
 				cl->usercoord = true;
 				moveresize(cl->id, cl->x, cl->y, cl->width, cl->height);
+				if (!cl->fixed && !cl->iconic && was_visible != (cl->ws == newws)) {
+					if (was_visible) {
+						cl->ignore_unmap++;
+						xcb_unmap_window(conn, cl->id);
+					} else {
+						xcb_map_window(conn, cl->id);
+					}
+				}
 				raisewindow(cl->id);
 				fitonscreen(cl);
 			}
@@ -352,10 +390,18 @@ focuslastwin(const Arg *arg)
 void
 delfromworkspace(struct client *client)
 {
-	if(client->ws < 0)
+	int ws = client->ws;
+
+	if (ws < 0)
 		return;
-	delitem(&wslist[client->ws], client->wsitem);
-	client->wsitem = NULL;
+	if (client->prev)
+		client->prev->next = client->next;
+	else
+		workspaces[ws].head = client->next;
+	if (client->next)
+		client->next->prev = client->prev;
+	else
+		workspaces[ws].tail = client->prev;
 	client->ws = -1;
 }
 
@@ -422,10 +468,8 @@ updateclientlist(void)
 {
 	uint32_t len, i, count = 0;
 	xcb_window_t *children;
-	struct client *cl;
 	khiter_t k;
 
-	/* can only be called after the first window has been spawn */
 	xcb_query_tree_reply_t *reply = xcb_query_tree_reply(conn,
 			xcb_query_tree(conn, screen->root), 0);
 
@@ -438,36 +482,29 @@ updateclientlist(void)
 	len = xcb_query_tree_children_length(reply);
 	children = xcb_query_tree_children(reply);
 
-	xcb_window_t *stack_wins = malloc(sizeof(xcb_window_t) * (len ? len : 1));
-	if (stack_wins != NULL) {
-		for (i = 0; i < len; i++) {
-			cl = findclient(&children[i]);
-			if (cl != NULL)
-				stack_wins[count++] = cl->id;
-		}
-		xcb_ewmh_set_client_list_stacking(ewmh, 0, count, stack_wins);
-		free(stack_wins);
+	/* Compact the reply in place, preserving the server's stacking order. */
+	for (i = 0; i < len; i++) {
+		if (findclient(&children[i]) != NULL)
+			children[count++] = children[i];
+	}
+	xcb_ewmh_set_client_list_stacking(ewmh, 0, count, children);
+	free(reply);
+
+	count = kh_size(clientmap);
+	if (count == 0) {
+		xcb_ewmh_set_client_list(ewmh, 0, 0, NULL);
+		return;
 	}
 
-	count = clientmap != NULL ? kh_size(clientmap) : 0;
-
-	xcb_window_t *map_wins = malloc(sizeof(xcb_window_t) * (count ? count : 1));
+	xcb_window_t *map_wins = malloc(sizeof(xcb_window_t) * count);
 	if (map_wins != NULL) {
 		count = 0;
-		if (clientmap != NULL) {
-			for (k = kh_begin(clientmap); k != kh_end(clientmap); ++k) {
-				if (!kh_exist(clientmap, k))
-					continue;
-				cl = kh_value(clientmap, k);
-				if (cl != NULL)
-					map_wins[count++] = cl->id;
-			}
-		}
+		for (k = kh_begin(clientmap); k != kh_end(clientmap); ++k)
+			if (kh_exist(clientmap, k))
+				map_wins[count++] = kh_key(clientmap, k);
 		xcb_ewmh_set_client_list(ewmh, 0, count, map_wins);
 		free(map_wins);
 	}
-
-	free(reply);
 }
 
 /* get screen of display */
@@ -503,18 +540,9 @@ cleanup(void)
 {
 	khiter_t k;
 
-    free(ev);
-    struct item *curr,*wsitem;
-    for(int i = 0; i < WORKSPACES; i++){
-        if(!wslist[i])
-            continue;
-        curr = wslist[i];
-        while(curr){
-            wsitem = curr;
-            curr = curr->next;
-            free(wsitem);
-        }
-    }
+	free(ev);
+	if (keysyms != NULL)
+		xcb_key_symbols_free(keysyms);
 	if (clientmap != NULL) {
 		for (k = kh_begin(clientmap); k != kh_end(clientmap); ++k)
 			if (kh_exist(clientmap, k))
@@ -646,45 +674,32 @@ get_unkil_state(xcb_drawable_t win)
 }
 
 void
-check_name(struct client *client)
+check_name(struct client *client, xcb_get_property_cookie_t cookie)
 {
-	xcb_get_property_reply_t *reply ;
-	unsigned int reply_len;
-	char *wm_name_window;
-	unsigned int i;
+	xcb_get_property_reply_t *reply = xcb_get_property_reply(conn, cookie, NULL);
+	char name[NAME_WORDS * 4 + 1];
 	uint32_t values[1] = { 0 };
 
-	if (NULL == client)
+	if (reply == NULL)
 		return;
 
-	reply = xcb_get_property_reply(conn, xcb_get_property(conn, false,
-				client->id, getatom(LOOK_INTO) ,
-				XCB_GET_PROPERTY_TYPE_ANY, 0,60), NULL
-	);
-
-	if (reply == NULL || xcb_get_property_value_length(reply) == 0) {
-		if (NULL!=reply)
-			free(reply);
+	int len = xcb_get_property_value_length(reply);
+	if (len <= 0 || len > NAME_WORDS * 4) {
+		free(reply);
 		return;
 	}
 
-	reply_len = xcb_get_property_value_length(reply);
-	wm_name_window = malloc(sizeof(char*) * (reply_len+1));;
-	memcpy(wm_name_window, xcb_get_property_value(reply), reply_len);
-	wm_name_window[reply_len] = '\0';
+	memcpy(name, xcb_get_property_value(reply), len);
+	name[len] = '\0';
+	free(reply);
 
-	if(NULL != reply)
-		free(reply);
-
-	for(i=0;i<sizeof(ignore_names)/sizeof(__typeof__(*ignore_names));i++)
-		if (strstr(wm_name_window, ignore_names[i]) !=NULL) {
+	for (unsigned int i = 0; i < LENGTH(ignore_names); i++)
+		if (strstr(name, ignore_names[i]) != NULL) {
 			client->ignore_borders = true;
 			xcb_configure_window(conn, client->id,
 					XCB_CONFIG_WINDOW_BORDER_WIDTH, values);
 			break;
 		}
-
-	free(wm_name_window);
 }
 
 /* Add a window, specified by client, to workspace ws. */
@@ -694,18 +709,15 @@ addtoworkspace(struct client *client, uint32_t ws)
 	if (ws >= WORKSPACES) {
 		ws = curws;
 	}
-	struct item *item = additem(&wslist[ws]);
 
-	if (client == NULL)
-		return;
-
-	if (NULL == item)
-		return;
-
-	/* Remember our place in the workspace window list. */
-	client->wsitem = item;
+	client->prev = NULL;
+	client->next = workspaces[ws].head;
+	if (client->next)
+		client->next->prev = client;
+	else
+		workspaces[ws].tail = client;
+	workspaces[ws].head = client;
 	client->ws = ws;
-	item->data         = client;
 
 	/* Set window hint property so we can survive a crash. Like "fixed" */
 	if (!client->fixed)
@@ -718,16 +730,15 @@ changeworkspace_helper(const uint32_t ws)
 {
 	xcb_query_pointer_reply_t *pointer;
 	struct client *client;
-	struct item *item;
+	struct client *next;
 	khiter_t k;
 	if (ws == curws)
 		return;
 	xcb_ewmh_set_current_desktop(ewmh, 0, ws);
 	/* Go through list of current ws.
 	 * Unmap everything that isn't fixed and not on a sticky monitor. */
-	for (item=wslist[curws]; item != NULL;) {
-		client = item->data;
-		item = item->next;
+	for (client = workspaces[curws].head; client != NULL; client = next) {
+		next = client->next;
 		if (client->monitor != NULL && client->monitor->is_sticky)
 			continue;
 		setborders(client,false);
@@ -740,8 +751,7 @@ changeworkspace_helper(const uint32_t ws)
 			addtoworkspace(client,ws);
 		}
 	}
-	for (item=wslist[ws]; item != NULL; item = item->next) {
-		client = item->data;
+	for (client = workspaces[ws].head; client != NULL; client = client->next) {
 		if (client->monitor != NULL && client->monitor->is_sticky)
 			continue;
 		if (!client->fixed && !client->iconic)
@@ -806,9 +816,8 @@ changeworkspace_monitor_helper(const uint32_t ws)
 	uint32_t oldws = mon->curws;
 
 	/* Unmap windows on old workspace on this monitor */
-	for (struct item *item = wslist[oldws]; item != NULL;) {
-		struct client *client = item->data;
-		item = item->next;
+	for (struct client *client = workspaces[oldws].head; client != NULL;) {
+		struct client *next = client->next;
 
 		if (client->monitor == mon) {
 			setborders(client, false);
@@ -820,11 +829,11 @@ changeworkspace_monitor_helper(const uint32_t ws)
 				addtoworkspace(client, ws);
 			}
 		}
+		client = next;
 	}
 
 	/* Map windows on new workspace for this monitor */
-	for (struct item *item = wslist[ws]; item != NULL; item = item->next) {
-		struct client *client = item->data;
+	for (struct client *client = workspaces[ws].head; client != NULL; client = client->next) {
 		if (client->monitor == mon && !client->fixed && !client->iconic)
 			xcb_map_window(conn, client->id);
 	}
@@ -943,7 +952,6 @@ sendtoworkspace(const Arg *arg)
 	// correct order is delete first add later.
     delfromworkspace(focuswin);
     addtoworkspace(focuswin, arg->i);
-    xcb_ewmh_set_wm_desktop(ewmh, focuswin->id, arg->i);
     focuswin->ignore_unmap++;
     xcb_unmap_window(conn, focuswin->id);
     xcb_flush(conn);
@@ -988,23 +996,17 @@ forgetclient(struct client *client)
 		top_win = 0;
 	if (client->id == dock_win)
 		dock_win = 0;
+	if (focuswin == client)
+		focuswin = NULL;
+	for (unsigned int ws = 0; ws < WORKSPACES; ws++)
+		if (lastwin[ws] == client)
+			lastwin[ws] = NULL;
 	/* Delete client from the workspace list it belongs to. */
 	delfromworkspace(client);
 
 	delclientindex(client->id);
 
 	free(client);
-}
-
-/* Forget everything about a client with client->id win. */
-void
-forgetwin(xcb_window_t win)
-{
-	struct client *client;
-
-	client = findclient(&win);
-	if (client != NULL)
-		forgetclient(client);
 }
 
 void
@@ -1219,7 +1221,7 @@ newwin(xcb_generic_event_t *ev)
 		raisewindow(client->id);
 		centerpointer(e->window, client);
 
-		if (!client->maxed)
+		if (!client->maxed && !client->input_focus && !client->needs_take_focus)
 			setborders(client, true);
 		// always focus new window
 		setfocus(client);
@@ -1236,13 +1238,13 @@ struct client *
 setupwin(xcb_window_t win)
 {
 	unsigned int i;
-	uint32_t values[2];
+	uint32_t values[] = { conf.empty_col,
+		XCB_EVENT_MASK_ENTER_WINDOW | XCB_EVENT_MASK_PROPERTY_CHANGE };
 	xcb_atom_t a;
 	xcb_size_hints_t hints;
 	xcb_ewmh_get_atoms_reply_t win_type;
 	xcb_window_t prop;
 	struct client *client;
-	xcb_get_property_cookie_t cookie;
 	xcb_icccm_get_wm_protocols_reply_t protocols;
 	bool is_dialog = false;
 
@@ -1264,38 +1266,22 @@ setupwin(xcb_window_t win)
 		}
 		xcb_ewmh_get_atoms_reply_wipe(&win_type);
 	}
-	values[0] = XCB_EVENT_MASK_ENTER_WINDOW | XCB_EVENT_MASK_PROPERTY_CHANGE;
-	xcb_change_window_attributes(conn, win, XCB_CW_BACK_PIXEL,
-			&conf.empty_col);
-	xcb_change_window_attributes_checked(conn, win, XCB_CW_EVENT_MASK,
+	xcb_change_window_attributes(conn, win, XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK,
 			values);
 
 	/* Add this window to the X Save Set. */
 	xcb_change_save_set(conn, XCB_SET_MODE_INSERT, win);
 
-	client = malloc(sizeof(struct client));
+	client = calloc(1, sizeof(struct client));
 
 	if (NULL == client)
 		return NULL;
 
 	client->id = win;
-	client->x = client->y = client->width = client->height
-		= client->min_width = client->min_height = client->base_width
-		= client->base_height = 0;
-
 	client->max_width     = screen->width_in_pixels;
 	client->max_height    = screen->height_in_pixels;
 	client->width_inc     = client->height_inc = 1;
-	client->usercoord     = client->vertmaxed = client->hormaxed
-		= client->maxed = client->unkillable= client->fixed
-		= client->ignore_borders= client->iconic = client->needs_take_focus = false;
 	client->input_focus   = true;
-
-	client->monitor       = NULL;
-	client->ignore_unmap  = 0;
-
-	/* Initialize workspace pointers. */
-	client->wsitem = NULL;
 	client->ws = -1;
 
 	if (!addclientindex(client)) {
@@ -1303,45 +1289,27 @@ setupwin(xcb_window_t win)
 		return NULL;
 	}
 
-	/* Get window geometry. */
-	getgeom(&client->id, &client->x, &client->y, &client->width,
-			&client->height, &client->depth);
+	/* Send independent requests before waiting for their replies. */
+	xcb_get_geometry_cookie_t geometry = xcb_get_geometry(conn, win);
+	xcb_get_property_cookie_t normal_hints = xcb_icccm_get_wm_normal_hints_unchecked(conn, win);
+	xcb_get_property_cookie_t wm_hints = xcb_icccm_get_wm_hints_unchecked(conn, win);
+	xcb_get_property_cookie_t wm_protocols = xcb_icccm_get_wm_protocols(conn, win, ewmh->WM_PROTOCOLS);
+	xcb_get_property_cookie_t transient = xcb_icccm_get_wm_transient_for_unchecked(conn, win);
+	xcb_get_property_cookie_t leader = request_client_leader(win);
+	xcb_get_property_cookie_t name = xcb_get_property(conn, false, win,
+			ATOM[wm_name_rule], XCB_GET_PROPERTY_TYPE_ANY, 0, NAME_WORDS);
 
-	/* Get the window's incremental size step, if any.*/
-	xcb_icccm_get_wm_normal_hints_reply(conn,
-			xcb_icccm_get_wm_normal_hints_unchecked(conn, win),
-			&hints, NULL
-	);
+	getgeom(client, geometry);
+	client->leader = read_client_leader(leader);
 
-	/* The user specified the position coordinates.
-	 * Remember that so we can use geometry later. */
-	if (hints.flags &XCB_ICCCM_SIZE_HINT_US_POSITION)
-		client->usercoord = true;
-
-	if (hints.flags &XCB_ICCCM_SIZE_HINT_P_MIN_SIZE) {
-		client->min_width  = hints.min_width;
-		client->min_height = hints.min_height;
-	}
-
-	if (hints.flags &XCB_ICCCM_SIZE_HINT_P_MAX_SIZE) {
-		client->max_width  = hints.max_width;
-		client->max_height = hints.max_height;
-	}
-
-	if (hints.flags &XCB_ICCCM_SIZE_HINT_P_RESIZE_INC) {
-		client->width_inc  = hints.width_inc;
-		client->height_inc = hints.height_inc;
-	}
-
-	if (hints.flags &XCB_ICCCM_SIZE_HINT_BASE_SIZE) {
-		client->base_width  = hints.base_width;
-		client->base_height = hints.base_height;
+	if (xcb_icccm_get_wm_normal_hints_reply(conn, normal_hints, &hints, NULL)) {
+		client->usercoord = hints.flags & XCB_ICCCM_SIZE_HINT_US_POSITION;
+		setsizehints(client, &hints);
 	}
 
 	/* Check WM_HINTS for input focus (No-Input model for apps like macopix) */
 	xcb_icccm_wm_hints_t wmh;
-	if (xcb_icccm_get_wm_hints_reply(conn,
-			xcb_icccm_get_wm_hints_unchecked(conn, win), &wmh, NULL)) {
+	if (xcb_icccm_get_wm_hints_reply(conn, wm_hints, &wmh, NULL)) {
 		if (wmh.flags & XCB_ICCCM_WM_HINT_INPUT)
 			client->input_focus = wmh.input;
 	}
@@ -1349,8 +1317,7 @@ setupwin(xcb_window_t win)
 	/* Check if client supports WM_TAKE_FOCUS.
 	 * This is needed for clients such as JetBrains IDE's which require
 	 * an explicit WM_TAKE_FOCUS message. */
-	cookie = xcb_icccm_get_wm_protocols(conn, client->id, ewmh->WM_PROTOCOLS);
-	if (xcb_icccm_get_wm_protocols_reply(conn, cookie, &protocols, NULL)) {
+	if (xcb_icccm_get_wm_protocols_reply(conn, wm_protocols, &protocols, NULL)) {
 		for (uint32_t i = 0; i < protocols.atoms_len; i++) {
 			if (protocols.atoms[i] == ATOM[wm_take_focus]) {
 				client->needs_take_focus = true;
@@ -1363,31 +1330,15 @@ setupwin(xcb_window_t win)
 	}
 
 	prop = XCB_NONE;
-	cookie = xcb_icccm_get_wm_transient_for_unchecked(conn, win);
-	if (cookie.sequence > 0) {
-		xcb_icccm_get_wm_transient_for_reply(conn, cookie, &prop, NULL);
-	}
+	xcb_icccm_get_wm_transient_for_reply(conn, transient, &prop, NULL);
 
 	struct client *parent_client = NULL;
+	if (prop == win)
+		prop = XCB_NONE;
 	if (prop != XCB_NONE && prop != screen->root) {
 		parent_client = findclient(&prop);
-		if (!parent_client) {
-			khiter_t k;
-
-			/* Check if prop is client leader of an existing client */
-			for (k = kh_begin(clientmap); k != kh_end(clientmap); ++k) {
-				struct client *c;
-
-				if (!kh_exist(clientmap, k))
-					continue;
-
-				c = kh_value(clientmap, k);
-				if (c && get_client_leader(c->id) == prop) {
-					parent_client = c;
-					break;
-				}
-			}
-		}
+		if (!parent_client)
+			parent_client = find_client_by_leader(prop, client);
 		if (!parent_client) {
 			/* Check if prop is a subwindow of a managed client */
 			xcb_window_t cur = prop;
@@ -1398,7 +1349,8 @@ setupwin(xcb_window_t win)
 					break;
 				cur = qtr->parent;
 				free(qtr);
-				parent_client = findclient(&cur);
+				if (cur != win)
+					parent_client = findclient(&cur);
 				if (parent_client)
 					break;
 			}
@@ -1406,28 +1358,12 @@ setupwin(xcb_window_t win)
 	}
 
 	/* Also check if this window shares a client leader with an existing client */
-	if (!parent_client && (is_dialog || prop != XCB_NONE)) {
-		xcb_window_t my_leader = get_client_leader(win);
-		if (my_leader != XCB_NONE && my_leader != win) {
-			if (focuswin && get_client_leader(focuswin->id) == my_leader) {
-				parent_client = focuswin;
-			} else {
-				khiter_t k;
-
-				for (k = kh_begin(clientmap); k != kh_end(clientmap); ++k) {
-					struct client *c;
-
-					if (!kh_exist(clientmap, k))
-						continue;
-
-					c = kh_value(clientmap, k);
-					if (c && get_client_leader(c->id) == my_leader) {
-						parent_client = c;
-						break;
-					}
-				}
-			}
-		}
+	if (!parent_client && (is_dialog || prop != XCB_NONE) &&
+			client->leader != XCB_NONE && client->leader != win) {
+		if (focuswin && focuswin->leader == client->leader)
+			parent_client = focuswin;
+		else
+			parent_client = find_client_by_leader(client->leader, client);
 	}
 
 	if (parent_client) {
@@ -1439,10 +1375,12 @@ setupwin(xcb_window_t win)
 		moveresize(client->id, client->x, client->y, client->width, client->height);
 		xcb_flush(conn);
 	} else if (prop != XCB_NONE && prop != screen->root) {
+		xcb_translate_coordinates_cookie_t coordinates =
+			xcb_translate_coordinates(conn, prop, screen->root, 0, 0);
+		xcb_get_geometry_cookie_t parent_geometry = xcb_get_geometry(conn, prop);
 		xcb_translate_coordinates_reply_t *trans = xcb_translate_coordinates_reply(conn,
-				xcb_translate_coordinates(conn, prop, screen->root, 0, 0), NULL);
-		xcb_get_geometry_reply_t *pgeom = xcb_get_geometry_reply(conn,
-				xcb_get_geometry(conn, prop), NULL);
+				coordinates, NULL);
+		xcb_get_geometry_reply_t *pgeom = xcb_get_geometry_reply(conn, parent_geometry, NULL);
 		if (trans && pgeom && pgeom->width > 1 && pgeom->height > 1) {
 			client->usercoord = true;
 			client->x = trans->dst_x + (int16_t)(pgeom->width / 2) - (int16_t)(client->width / 2);
@@ -1463,24 +1401,8 @@ setupwin(xcb_window_t win)
 		xcb_flush(conn);
 	}
 
-	check_name(client);
+	check_name(client, name);
 	return client;
-}
-
-/* wrapper to get xcb keycodes from keysymbol */
-xcb_keycode_t *
-xcb_get_keycodes(xcb_keysym_t keysym)
-{
-	xcb_key_symbols_t *keysyms;
-	xcb_keycode_t *keycode;
-
-	if (!(keysyms = xcb_key_symbols_alloc(conn)))
-		return NULL;
-
-	keycode = xcb_key_symbols_get_keycode(keysyms, keysym);
-	xcb_key_symbols_free(keysyms);
-
-	return keycode;
 }
 
 /* the wm should listen to key presses */
@@ -1499,16 +1421,16 @@ grabkeys(void)
 	xcb_ungrab_key(conn, XCB_GRAB_ANY, screen->root, XCB_MOD_MASK_ANY);
 
 	for (i=0; i<LENGTH(keys); i++) {
-		keycode = xcb_get_keycodes(keys[i].keysym);
+		keycode = xcb_key_symbols_get_keycode(keysyms, keys[i].keysym);
+		if (keycode == NULL)
+			continue;
 
-	for (k=0; keycode[k] != XCB_NO_SYMBOL; k++)
-		for (m=0; m<LENGTH(modifiers); m++)
-			xcb_grab_key(conn, 1, screen->root, keys[i].mod
-					| modifiers[m], keycode[k],
-					XCB_GRAB_MODE_ASYNC,//pointer mode
-					XCB_GRAB_MODE_ASYNC //keyboard mode
-			);
-	free(keycode); // allocated in xcb_get_keycodes()
+		for (k=0; keycode[k] != XCB_NO_SYMBOL; k++)
+			for (m=0; m<LENGTH(modifiers); m++)
+				xcb_grab_key(conn, 1, screen->root, keys[i].mod
+						| modifiers[m], keycode[k],
+						XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+		free(keycode);
 	}
 }
 
@@ -1527,10 +1449,8 @@ setup_keyboard(void)
 
 	modmap = xcb_get_modifier_mapping_keycodes(reply);
 
-	if (!modmap)
-		return false;
-
-	numlock = xcb_get_keycodes(XK_Num_Lock);
+	numlockmask = 0;
+	numlock = xcb_key_symbols_get_keycode(keysyms, XK_Num_Lock);
 
 	for (i=4; i<8; i++) {
 		for (j=0; j<reply->keycodes_per_modifier; j++) {
@@ -2040,49 +1960,27 @@ movewindow(xcb_drawable_t win, const int16_t x, const int16_t y)
 void
 focusnext_helper(bool arg)
 {
-	struct client *cl = NULL;
-	struct item *head = wslist[curws];
-	struct item *tail,*item = NULL;
-    // no windows on current workspace
-    if (NULL == head)
+	struct client *head = workspaces[curws].head;
+	struct client *cl;
+
+	if (head == NULL)
 		return;
-	// if no focus on current workspace, find first valid item on list.
-    if (NULL == focuswin || focuswin->ws != curws) {
-		for(item = head;item != NULL;item = item->next){
-			cl = item->data;
-			if(!cl->iconic)
-				break;
-		}
-    }else{
-		// find tail of list and make list circular.
-		for(tail = head = item = wslist[curws]; item != NULL;
-			tail = item,item = item->next);
-		head->prev = tail;
-		tail->next = head;
-		if (arg == TWOBWM_FOCUS_NEXT) {
-			// start from focus next and find first valid item on circular list.
-			head = item = focuswin->wsitem->next;
-			do{
-				cl = item->data;
-				if(!cl->iconic)
-					break;
-				item = item->next;
-			}while(item != head);
-		}else{
-			// start from focus previous and find first valid on circular list.
-			tail = item = focuswin->wsitem->prev;
-			do{
-				cl = item->data;
-				if(!cl->iconic)
-					break;
-				item = item->prev;
-			}while(item != tail);
-		}
-		// restore list.
-		wslist[curws]->prev->next = NULL;
-		wslist[curws]->prev = NULL;
+
+	if (focuswin == NULL || focuswin->ws != curws) {
+		for (cl = head; cl != NULL && cl->iconic; cl = cl->next)
+			;
+	} else {
+		struct client *tail = workspaces[curws].tail;
+
+		cl = focuswin;
+		do {
+			if (arg == TWOBWM_FOCUS_NEXT)
+				cl = cl->next ? cl->next : head;
+			else
+				cl = cl->prev ? cl->prev : tail;
+		} while (cl->iconic && cl != focuswin);
 	}
-	if(!item || !(cl = item->data) || cl->iconic)
+	if (cl == NULL || cl->iconic)
 		return;
 	raisewindow(cl->id);
 	centerpointer(cl->id,cl);
@@ -2312,16 +2210,7 @@ resizestep_aspect(const Arg *arg)
 static void
 snapwindow(struct client *client)
 {
-	struct item *item;
-	struct client *win;
-	int16_t mon_x, mon_y;
-	uint16_t mon_width, mon_height;
-
-	getmonsize(1, &mon_x,&mon_y,&mon_width,&mon_height,focuswin);
-
-	for (item = wslist[curws]; item != NULL; item = item->next) {
-		win = item->data;
-
+	for (struct client *win = workspaces[curws].head; win != NULL; win = win->next) {
 		if (client != win) {
 			if (abs((win->x +win->width) - client->x
 					+ conf.borderwidth) < borders[2])
@@ -2439,8 +2328,7 @@ setborders(struct client *client,const bool isitfocused)
 	// something weird happened, fix client
 	if (client->width == 0 || client->height == 0) {
 		// restore from geometry
-		getgeom(&client->id, &client->x, &client->y, &client->width,
-			&client->height, &client->depth);
+		getgeom(client, xcb_get_geometry(conn, client->id));
 		resize(client->id, client->width, client->height);
 		xcb_flush(conn);
 	}
@@ -2761,7 +2649,6 @@ maxhalf(const Arg *arg)
 	moveresize(focuswin->id, focuswin->x, focuswin->y,
 			focuswin->width, focuswin->height);
 
-	focuswin->verthor = true;
 	noborder(&temp, focuswin, false);
 	raise_current_window();
 	fitonscreen(focuswin);
@@ -2799,20 +2686,18 @@ getpointer(const xcb_drawable_t *win, int16_t *x, int16_t *y)
 }
 
 bool
-getgeom(const xcb_drawable_t *win, int16_t *x, int16_t *y, uint16_t *width,
-		uint16_t *height, uint8_t *depth)
+getgeom(struct client *client, xcb_get_geometry_cookie_t cookie)
 {
-	xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(conn,
-			xcb_get_geometry(conn, *win), NULL);
+	xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(conn, cookie, NULL);
 
 	if (NULL == geom)
 		return false;
 
-	*x = geom->x;
-	*y = geom->y;
-	*width = geom->width;
-	*height = geom->height;
-	*depth = geom->depth;
+	client->x = geom->x;
+	client->y = geom->y;
+	client->width = geom->width;
+	client->height = geom->height;
+	client->depth = geom->depth;
 
 	free(geom);
 	return true;
@@ -2824,7 +2709,7 @@ teleport(const Arg *arg)
 	int16_t pointx, pointy, mon_x, mon_y, temp = 0;
 	uint16_t mon_width, mon_height;
 
-	if (NULL == focuswin|| NULL == wslist[curws]|| focuswin->maxed)
+	if (NULL == focuswin || workspaces[curws].head == NULL || focuswin->maxed)
 		return;
 
 	if (!getpointer(&focuswin->id, &pointx, &pointy))
@@ -3001,21 +2886,6 @@ cursor_move(const Arg *arg)
 	xcb_flush(conn);
 }
 
-/* wrapper to get xcb keysymbol from keycode */
-static xcb_keysym_t
-xcb_get_keysym(xcb_keycode_t keycode)
-{
-	xcb_key_symbols_t *keysyms;
-
-	if (!(keysyms = xcb_key_symbols_alloc(conn)))
-		return 0;
-
-	xcb_keysym_t keysym = xcb_key_symbols_get_keysym(keysyms, keycode, 0);
-	xcb_key_symbols_free(keysyms);
-
-	return keysym;
-}
-
 void
 circulaterequest(xcb_generic_event_t *ev)
 {
@@ -3033,7 +2903,7 @@ void
 handle_keypress(xcb_generic_event_t *e)
 {
 	xcb_key_press_event_t *ev       = (xcb_key_press_event_t *)e;
-	xcb_keysym_t           keysym   = xcb_get_keysym(ev->detail);
+	xcb_keysym_t           keysym   = xcb_key_symbols_get_keysym(keysyms, ev->detail, 0);
 
 	for (unsigned int i=0; i<LENGTH(keys); i++) {
 		if (keysym == keys[i].keysym && CLEANMASK(keys[i].mod)
@@ -3166,14 +3036,13 @@ configurerequest(xcb_generic_event_t *ev)
 xcb_cursor_t
 Create_Font_Cursor(xcb_connection_t *conn, uint16_t glyph)
 {
-	static xcb_font_t cursor_font;
-
-	cursor_font = xcb_generate_id (conn);
+	xcb_font_t cursor_font = xcb_generate_id(conn);
 	xcb_open_font(conn, cursor_font, strlen("cursor"), "cursor");
 	xcb_cursor_t cursor = xcb_generate_id (conn);
 	xcb_create_glyph_cursor(conn, cursor, cursor_font, cursor_font, glyph,
 			glyph + 1,0x3232, 0x3232, 0x3232, 0xeeee, 0xeeee, 0xeeec
 	);
+	xcb_close_font(conn, cursor_font);
 
 	return cursor;
 }
@@ -3181,60 +3050,30 @@ Create_Font_Cursor(xcb_connection_t *conn, uint16_t glyph)
 struct client
 create_back_win(void)
 {
-	struct client temp_win;
-	uint32_t values[1] = { conf.focuscol };
-
-	temp_win.id = xcb_generate_id(conn);
-	xcb_create_window(conn,
-			/* depth */
-			XCB_COPY_FROM_PARENT,
-			/* window Id */
-			temp_win.id,
-			/* parent window */
-			screen->root,
-			/* x, y */
-			focuswin->x,
-			focuswin->y,
-			/* width, height */
-			focuswin->width,
-			focuswin->height,
-			/* border width */
-			borders[3],
-			/* class */
-			XCB_WINDOW_CLASS_INPUT_OUTPUT,
-			/* visual */
-			screen->root_visual,
-			XCB_CW_BORDER_PIXEL,
-			values
-	);
-
-	if (conf.enable_compton)
-	{
-		values[0] = 1;
-		xcb_change_window_attributes(conn, temp_win.id,
-				XCB_BACK_PIXMAP_PARENT_RELATIVE, values);
-	}
-	else
-	{
-		values[0] = conf.unfocuscol;
-		xcb_change_window_attributes(conn, temp_win.id,
-				XCB_CW_BACK_PIXEL, values);
-	}
-
-	temp_win.x              = focuswin->x;
-	temp_win.y              = focuswin->y;
-	temp_win.width          = focuswin->width;
-	temp_win.unkillable     = focuswin->unkillable;
-	temp_win.fixed          = focuswin->fixed;
-	temp_win.height         = focuswin->height;
-	temp_win.width_inc      = focuswin->width_inc;
-	temp_win.height_inc     = focuswin->height_inc;
-	temp_win.base_width     = focuswin->base_width;
-	temp_win.base_height    = focuswin->base_height;
-	temp_win.monitor        = focuswin->monitor;
-	temp_win.min_height     = focuswin->min_height;
-	temp_win.min_width      = focuswin->min_width;
-	temp_win.ignore_borders = focuswin->ignore_borders;
+	struct client temp_win = {
+		.id = xcb_generate_id(conn),
+		.x = focuswin->x,
+		.y = focuswin->y,
+		.width = focuswin->width,
+		.height = focuswin->height,
+		.width_inc = focuswin->width_inc,
+		.height_inc = focuswin->height_inc,
+		.base_width = focuswin->base_width,
+		.base_height = focuswin->base_height,
+		.monitor = focuswin->monitor,
+		.min_width = focuswin->min_width,
+		.min_height = focuswin->min_height,
+		.ignore_borders = focuswin->ignore_borders,
+	};
+	uint32_t mask = conf.enable_compton ? XCB_CW_BACK_PIXMAP : XCB_CW_BACK_PIXEL;
+	uint32_t values[] = {
+		conf.enable_compton ? XCB_BACK_PIXMAP_PARENT_RELATIVE : conf.unfocuscol,
+		conf.focuscol,
+	};
+	xcb_create_window(conn, XCB_COPY_FROM_PARENT, temp_win.id, screen->root,
+			temp_win.x, temp_win.y, temp_win.width, temp_win.height,
+			borders[3], XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual,
+			mask | XCB_CW_BORDER_PIXEL, values);
 
 	return temp_win;
 }
@@ -3246,7 +3085,7 @@ mousemotion(const Arg *arg)
 	xcb_query_pointer_reply_t *pointer;
 	xcb_grab_pointer_reply_t  *grab_reply;
 	xcb_motion_notify_event_t *ev = NULL;
-	xcb_generic_event_t       *e  = NULL;
+	xcb_generic_event_t *e = NULL, *next = NULL;
 	bool ungrab;
 
 	pointer = xcb_query_pointer_reply(conn,
@@ -3264,6 +3103,7 @@ mousemotion(const Arg *arg)
 	winy = focuswin->y;
 	winw = focuswin->width;
 	winh = focuswin->height;
+	free(pointer);
 
 	xcb_cursor_t cursor;
 	struct client example;
@@ -3284,11 +3124,12 @@ mousemotion(const Arg *arg)
 			, NULL
 	);
 
-	if (grab_reply->status != XCB_GRAB_STATUS_SUCCESS) {
+	if (!grab_reply || grab_reply->status != XCB_GRAB_STATUS_SUCCESS) {
 		free(grab_reply);
+		xcb_free_cursor(conn, cursor);
 
 		if (arg->i == TWOBWM_RESIZE)
-			xcb_unmap_window(conn,example.id);
+			xcb_destroy_window(conn, example.id);
 
 		return;
 	}
@@ -3297,11 +3138,11 @@ mousemotion(const Arg *arg)
 	ungrab = false;
 
 	do {
-		if (NULL!=e)
-			free(e);
-
-		while(!(e = xcb_wait_for_event(conn)))
-			xcb_flush(conn);
+		free(e);
+		e = next ? next : xcb_wait_for_event(conn);
+		next = NULL;
+		if (e == NULL)
+			break;
 
 		switch (e->response_type & ~0x80) {
 		case XCB_CONFIGURE_REQUEST:
@@ -3309,6 +3150,12 @@ mousemotion(const Arg *arg)
 			events[e->response_type & ~0x80](e);
 			break;
 		case XCB_MOTION_NOTIFY:
+			/* Use the last queued motion before the next non-motion event. */
+			while ((next = xcb_poll_for_queued_event(conn)) &&
+					(next->response_type & ~0x80) == XCB_MOTION_NOTIFY) {
+				free(e);
+				e = next;
+			}
 			ev = (xcb_motion_notify_event_t*)e;
 			if (arg->i == TWOBWM_MOVE)
 				mousemove(winx + ev->root_x - mx,
@@ -3317,7 +3164,6 @@ mousemotion(const Arg *arg)
 				mouseresize(&example, winw + ev->root_x - mx,
 						winh + ev->root_y - my);
 
-			xcb_flush(conn);
 			break;
 		case XCB_KEY_PRESS:
 		case XCB_KEY_RELEASE:
@@ -3337,14 +3183,13 @@ mousemotion(const Arg *arg)
 		}
 	} while (!ungrab && focuswin != NULL);
 
-	free(pointer);
-    if (NULL != e)
-        free(e);
+	free(e);
+	free(next);
 	xcb_free_cursor(conn,cursor);
 	xcb_ungrab_pointer(conn, XCB_CURRENT_TIME);
 
 	if (arg->i == TWOBWM_RESIZE)
-		xcb_unmap_window(conn,example.id);
+		xcb_destroy_window(conn, example.id);
 
 	xcb_flush(conn);
 }
@@ -3579,21 +3424,15 @@ clientmessage(xcb_generic_event_t *ev)
 void
 destroynotify(xcb_generic_event_t *ev)
 {
-	struct client *cl;
-
 	xcb_destroy_notify_event_t *e = (xcb_destroy_notify_event_t *) ev;
-	if (NULL != focuswin && focuswin->id == e->window)
-		focuswin = NULL;
+	struct client *cl = findclient(&e->window);
 
-	if (NULL != lastwin[curws] && lastwin[curws]->id == e->window)
-		lastwin[curws] = NULL;
+	if (dock_win == e->window)
+		dock_win = XCB_NONE;
+	if (cl == NULL)
+		return;
 
-	cl = findclient( & e->window);
-
-	/* Find this window in list of clients and forget about it. */
-	if (NULL != cl)
-		forgetwin(cl->id);
-
+	forgetclient(cl);
 	updateclientlist();
 }
 
@@ -3669,7 +3508,6 @@ enternotify(xcb_generic_event_t *ev)
 		}
 
 		setfocus(client);
-		setborders(client,true);
 	}
 }
 
@@ -3715,10 +3553,10 @@ unmapnotify(xcb_generic_event_t *ev)
 	if (lastwin[curws]!=NULL && client->id == lastwin[curws]->id)
 		lastwin[curws] = NULL;
 
-	if (client->iconic == false)
+	if (!client->iconic) {
 		forgetclient(client);
-
-	updateclientlist();
+		updateclientlist();
+	}
 	if (focuswin == NULL) {// try to focus another window
 		pointer = xcb_query_pointer_reply(conn, xcb_query_pointer(conn,
 					screen->root), 0);
@@ -3735,14 +3573,13 @@ void
 mapnotify(xcb_generic_event_t *ev)
 {
 	xcb_mapping_notify_event_t *e = (xcb_mapping_notify_event_t *)ev;
-	xcb_key_symbols_t *keysyms;
-	if (!(keysyms = xcb_key_symbols_alloc(conn)))
+
+	if (e->request == XCB_MAPPING_POINTER)
 		return;
 	xcb_refresh_keyboard_mapping(keysyms, e);
-	xcb_key_symbols_free(keysyms);
 
-	setup_keyboard();
-	grabkeys();
+	if (setup_keyboard())
+		grabkeys();
 }
 
 void
@@ -3806,28 +3643,6 @@ run(void)
 		sigcode = 0;
 		twobwm_restart(NULL);
 	}
-}
-
-/* Get a defined atom from the X server. */
-xcb_atom_t
-getatom(const char *atom_name)
-{
-	xcb_intern_atom_cookie_t atom_cookie = xcb_intern_atom(conn, 0,
-			strlen(atom_name), atom_name);
-
-	xcb_intern_atom_reply_t *rep = xcb_intern_atom_reply(conn, atom_cookie,
-			NULL);
-
-	/* XXX Note that we return 0 as an atom if anything goes wrong.
-	 * Might become interesting.*/
-
-	if (NULL == rep)
-		return 0;
-
-	xcb_atom_t atom = rep->atom;
-
-	free(rep);
-	return atom;
 }
 
 /* set the given client to listen to button events (presses / releases) */
@@ -3983,15 +3798,32 @@ setup(int scrno)
 
 	xcb_xrm_database_free(db);
 
-	for (i=0; i<NB_ATOMS; i++)
-		ATOM[i] = getatom(atomnames[i][0]);
+	static const char *const atomnames[] = {
+		[wm_delete_window] = "WM_DELETE_WINDOW",
+		[wm_change_state] = "WM_CHANGE_STATE",
+		[wm_take_focus] = "WM_TAKE_FOCUS",
+		[wm_state] = "WM_STATE",
+		[wm_client_leader] = "WM_CLIENT_LEADER",
+		[wm_name_rule] = LOOK_INTO,
+	};
+	xcb_intern_atom_cookie_t atoms[NB_ATOMS];
+	for (i = 0; i < NB_ATOMS; i++)
+		atoms[i] = xcb_intern_atom(conn, false, strlen(atomnames[i]), atomnames[i]);
+	for (i = 0; i < NB_ATOMS; i++) {
+		xcb_intern_atom_reply_t *reply = xcb_intern_atom_reply(conn, atoms[i], NULL);
+		if (reply) {
+			ATOM[i] = reply->atom;
+			free(reply);
+		}
+	}
 
 	randrbase = setuprandr();
 
 	if (!setupscreen())
 		return false;
 
-	if (!setup_keyboard())
+	keysyms = xcb_key_symbols_alloc(conn);
+	if (!keysyms || !setup_keyboard())
 		return false;
 
 	xcb_generic_error_t *error = xcb_request_check(conn,

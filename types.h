@@ -27,18 +27,19 @@ struct sizepos {
 	uint16_t width,height;
 };
 struct client {                     // Everything we know about a window.
+	struct monitor *monitor;        // The physical output this window is on.
+	struct client *prev, *next;     // Workspace focus order.
 	xcb_drawable_t id;              // ID of this window.
-	bool usercoord;                 // X,Y was set by -geom.
+	xcb_window_t leader;            // Client group from WM_CLIENT_LEADER.
+	int ws;                         // In which workspace this window belongs to.
 	int16_t x, y;                   // X/Y coordinate.
 	uint16_t width,height;          // Width,Height in pixels.
-	uint8_t  depth;                 // pixel depth
 	struct sizepos origsize;        // Original size if we're currently maxed.
 	uint16_t max_width, max_height,min_width, min_height, width_inc, height_inc,base_width, base_height;
-	bool fixed,unkillable,vertmaxed,hormaxed,maxed,verthor,ignore_borders,iconic,needs_take_focus,input_focus;
+	uint8_t depth;                  // Pixel depth.
+	bool usercoord;                 // X,Y was set by -geom.
+	bool fixed,unkillable,vertmaxed,hormaxed,maxed,ignore_borders,iconic,needs_take_focus,input_focus;
 	uint8_t ignore_unmap;           // UnmapNotify events we generated ourselves; ignore that many.
-	struct monitor *monitor;        // The physical output this window is on.
-	struct item *wsitem;            // Pointer to workspace window list.
-	int ws;                         // In which workspace this window belongs to.
 };
 struct winconf {                    // Window configuration data.
 	int16_t      x, y;

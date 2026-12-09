@@ -6,12 +6,13 @@ LIB_SUFFIX?=lib
 MANPREFIX?=$(PREFIX)/share/man
 TWOBWM_PATH?=${PREFIX}/bin/2bwm
 X11_INCLUDE?=/usr/local/include
+OPTFLAGS?=-Os
 
 #CC=clang
 DIST=2bwm-$(VERSION)
-SRC=2bwm.c khash.h list.h hidden.c config.h
+SRC=2bwm.c khash.h hidden.c config.h types.h definitions.h
 DISTFILES=Makefile README.md TODO 2bwm.man $(SRC)
-CFLAGS+=-Os -s -I${X11_INCLUDE} \
+CFLAGS+=${OPTFLAGS} -s -I${X11_INCLUDE} \
 		-DTWOBWM_PATH=\"${TWOBWM_PATH}\" 
 
 LDFLAGS+=-L${PREFIX}/${LIB_SUFFIX} -lxcb -lxcb-randr -lxcb-keysyms \
@@ -27,7 +28,7 @@ all: $(TARGETS)
 hidden: hidden.c
 	$(CC) -o $@ $(CFLAGS) hidden.c $(LDFLAGS)
 
-2bwm.o: 2bwm.c khash.h list.h config.h Makefile
+2bwm.o: 2bwm.c khash.h config.h types.h definitions.h Makefile
 
 install: $(TARGETS)
 	test -d $(DESTDIR)$(PREFIX)/bin || mkdir -p $(DESTDIR)$(PREFIX)/bin
